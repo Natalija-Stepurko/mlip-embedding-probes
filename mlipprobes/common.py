@@ -12,7 +12,7 @@ Sections
 3.  Sampling helpers (sqrt-weighted stratified slice, uniform query rows)
 4.  K-stability sweep math (notebook cell 6, verbatim)
 5.  Geometry diagnostics (covariance spectrum, cosine, Jaccard, CKA, SVCCA)
-6.  HDBSCAN helpers (adaptive calibration, scatter grid, post-hoc, ARI/NMI)
+6.  HDBSCAN helpers (adaptive calibration, scatter grid, post-hoc, ARI / within-cluster homogeneity)
 7.  Summary assembly + progress queue listener
 """
 
@@ -65,7 +65,7 @@ class EmbType:
     sweep_ks_base: list[int] = field(default_factory=lambda: [5, 10, 15, 20, 30, 50])
     # adaptive_k strategy: "sqrt_n_mats", "p75_pts_per_mat"
     adaptive_k: str = "sqrt_n_mats"
-    # ARI/NMI extra per-row properties (e.g. element_identity for atoms, bond_type for edges)
+    # extra per-row properties for the cluster scores (e.g. element_identity for atoms, bond_type for edges)
     extra_ari_props: list[str] = field(default_factory=list)
 
 
@@ -890,73 +890,121 @@ def posthoc_table(labels: np.ndarray, mids: np.ndarray, structs: dict,
     return buf.getvalue()
 
 
-def ari_nmi_for_row_property(labels: np.ndarray, prop_values: np.ndarray,
-                                is_continuous: bool, n_bins: int = 5,
-                                min_valid: int = 10) -> tuple[float, float]:
-    """ARI + NMI between HDBSCAN labels and a per-row property.
+def property_classes(vals: np.ndarray) -> np.ndarray:
+    """Classes of a continuous property for ARI: quartiles (-1 where not finite).
 
-    For continuous properties: bin into quintiles (duplicates='drop').
-    Returns (NaN, NaN) if too few valid rows.
+    A property with more than a quarter of exact zeros (band gap: metals) would have quartile edges
+    inside the zeros. Its zeros form one class (0) and the non-zero values are cut into quartiles (1-4).
     """
-    from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
-    import pandas as pd
+    v = np.asarray(vals, dtype=float)
+    out = np.full(len(v), -1, dtype=int)
+    ok = np.isfinite(v)
+    if not ok.any():
+        return out
+    zero = ok & (v == 0)
+    zero_class = zero.sum() > 0.25 * ok.sum()
+    part = ok & ~zero if zero_class else ok
+    q = np.percentile(v[part], [25, 50, 75])
+    out[part] = np.searchsorted(q, v[part], side="left") + (1 if zero_class else 0)
+    if zero_class:
+        out[zero] = 0
+    return out
 
+
+def ari_homogeneity_for_row_property(labels: np.ndarray, prop_values: np.ndarray,
+                                       is_continuous: bool,
+                                       min_valid: int = 10) -> tuple[float, float]:
+    """ARI and within-cluster homogeneity between HDBSCAN labels and a per-row property.
+
+    Points labelled noise (-1) belong to no cluster and are excluded from both scores.
+
+    ARI: agreement between the cluster partition and the property classes. A continuous property is
+    cut into classes by property_classes().
+
+    Within-cluster homogeneity: how similar the property values are within clusters.
+      categorical  purity of the clusters (size-weighted share of each cluster taken by its majority
+                   class), corrected for the share p of the largest class: (purity - p) / (1 - p)
+      continuous   share of the variance explained by cluster membership on the unbinned values,
+                   adjusted for the number of clusters k among the n clustered points:
+                   1 - (SS_within / (n - k)) / (SS_total / (n - 1))
+    Both are 0 when clusters are no more homogeneous than the whole set and 1 when every cluster
+    holds a single class or value. Returns (NaN, NaN) if too few valid rows.
+    """
+    from sklearn.metrics import adjusted_rand_score
+
+    nan = (float("nan"), float("nan"))
+    labels = np.asarray(labels)
     valid = labels != -1
     if is_continuous:
         vals = np.asarray(prop_values, dtype=float)
         mask = valid & np.isfinite(vals)
         if mask.sum() < min_valid:
-            return float("nan"), float("nan")
-        try:
-            bins = pd.qcut(vals[mask], q=n_bins, labels=False, duplicates="drop")
-        except ValueError:
-            return float("nan"), float("nan")
-        if len(np.unique(bins)) < 2:
-            return float("nan"), float("nan")
-        return (float(adjusted_rand_score(bins, labels[mask])),
-                float(normalized_mutual_info_score(bins, labels[mask])))
-    else:
-        raw = np.asarray(prop_values, dtype=object)
-        mask = valid & np.array([v not in (None, "", "None") for v in raw])
-        if mask.sum() < min_valid:
-            return float("nan"), float("nan")
-        if len(np.unique(raw[mask].astype(str))) < 2:
-            return float("nan"), float("nan")
-        return (float(adjusted_rand_score(raw[mask], labels[mask])),
-                float(normalized_mutual_info_score(raw[mask], labels[mask])))
+            return nan
+        cls = property_classes(vals)[mask]
+        if len(np.unique(cls)) < 2:
+            return nan
+        _, c = np.unique(labels[mask], return_inverse=True)
+        k, n, x = int(c.max()) + 1, int(mask.sum()), vals[mask]
+        sums = np.bincount(c, weights=x, minlength=k)
+        cnt = np.bincount(c, minlength=k)
+        ss_within = float((x ** 2).sum() - (sums ** 2 / cnt).sum())
+        ss_total = float(((x - x.mean()) ** 2).sum())
+        hom = 1 - (ss_within / (n - k)) / (ss_total / (n - 1)) if n > k and ss_total > 0 else float("nan")
+        return float(adjusted_rand_score(cls, labels[mask])), float(hom)
+    raw = np.asarray(prop_values, dtype=object)
+    mask = valid & np.array([v not in (None, "", "None") for v in raw])
+    if mask.sum() < min_valid:
+        return nan
+    _, y = np.unique(raw[mask].astype(str), return_inverse=True)
+    if y.max() < 1:
+        return nan
+    _, c = np.unique(labels[mask], return_inverse=True)
+    n = int(mask.sum())
+    tab = np.zeros((int(c.max()) + 1, int(y.max()) + 1))
+    np.add.at(tab, (c, y), 1)
+    p_max = tab.sum(0).max() / n
+    hom = (tab.max(1).sum() / n - p_max) / (1 - p_max)
+    return float(adjusted_rand_score(y, labels[mask])), float(hom)
 
 
-def plot_ari_nmi_heatmap(ari: dict[str, np.ndarray], nmi: dict[str, np.ndarray],
-                          props_in_order: list[str],
-                          n_cat_split: int,
-                          emb_types: list[str], emb_type_titles: dict[str, str],
-                          layer_lbls: list[str], title: str,
-                          out_path: Path, caveat: str | None = None) -> None:
-    """Per-emb-type ARI/NMI heatmaps. Rows: emb_types × {ARI, NMI}; cols: layers.
+def plot_ari_homogeneity_heatmap(ari: dict[str, np.ndarray], hom: dict[str, np.ndarray],
+                                   props_in_order: list[str],
+                                   n_cat_split: int,
+                                   emb_types: list[str], emb_type_titles: dict[str, str],
+                                   layer_lbls: list[str], title: str,
+                                   out_path: Path, caveat: str | None = None,
+                                   noise: dict[str, np.ndarray] | None = None) -> None:
+    """Per-emb-type heatmaps of ARI (top row) and within-cluster homogeneity (bottom row).
 
-    Layout: one column per (emb_type), one row per metric (ARI/NMI). Each cell is
-    the props × layers heatmap for that (type, metric).
+    Each cell is the props x layers heatmap for that (type, score). `noise` gives, per emb type, the
+    share of points HDBSCAN left unclustered at each layer; those points are excluded from both
+    scores and the share is printed under the layer label.
     """
     n_types = len(emb_types)
     n_lay = len(layer_lbls)
     fig, axes = plt.subplots(2, n_types,
-                              figsize=(5.5 * n_types, 0.45 * len(props_in_order) + 2.5),
+                              figsize=(5.5 * n_types, 0.45 * len(props_in_order) + 3.2),
                               squeeze=False)
     fig.suptitle(title + (f"\n{caveat}" if caveat else ""),
                   fontsize=11, y=1.01)
     cmap = plt.get_cmap("RdYlGn").copy()
     cmap.set_bad("#d8d8d8")
+    rows = [("ARI: does the clustering reproduce the property-label partition?", ari),
+            ("Within-cluster homogeneity: how similar are the property values within clusters?", hom)]
     for col, et in enumerate(emb_types):
-        for row, (name, data) in enumerate([("ARI", ari), ("NMI", nmi)]):
+        ticks = list(layer_lbls)
+        if noise is not None and et in noise:
+            ticks = [f"{l}\n{100 * z:.0f} % noise" if np.isfinite(z) else l for l, z in zip(layer_lbls, noise[et])]
+        for row, (name, data) in enumerate(rows):
             ax = axes[row][col]
             mat = data[et]  # shape (n_props, n_layers)
             mat_masked = np.ma.masked_invalid(mat)
             im = ax.imshow(mat_masked, aspect="auto", cmap=cmap, vmin=0, vmax=1)
             ax.set_xticks(range(n_lay))
-            ax.set_xticklabels(layer_lbls, rotation=35, ha="right", fontsize=8)
+            ax.set_xticklabels(ticks, rotation=35, ha="right", fontsize=8)
             ax.set_yticks(range(len(props_in_order)))
             ax.set_yticklabels(props_in_order, fontsize=8)
-            ax.set_title(f"{emb_type_titles.get(et, et)}\n{name}", fontsize=10)
+            ax.set_title(f"{emb_type_titles.get(et, et)}\n{name}", fontsize=8)
             # White line between categorical and continuous
             if 0 < n_cat_split < len(props_in_order):
                 ax.axhline(n_cat_split - 0.5, color="white", lw=1.6)

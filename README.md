@@ -162,7 +162,8 @@ left off, and re-running a finished stage does nothing.
 | script | what it does | writes |
 |---|---|---|
 | `organisation_orb.py`, `organisation_uma.py` | PCA, UMAP, chance-corrected k-NN purity and 1−LVR per layer and read-out (UMA: per channel view); also builds the pooled per-material caches every later stage reads. **Run before `health_qc_*`.** | `results/<model>/plots/` |
-| `health_qc_orb.py`, `health_qc_uma.py` | PCA-90, cosine, condition number, adjacent-layer CKA / SVCCA / k-NN Jaccard, HDBSCAN with ARI / NMI against every target. | `results/<model>/plots/qc/` |
+| `health_qc_orb.py`, `health_qc_uma.py` | PCA-90, cosine, condition number, adjacent-layer CKA / SVCCA / k-NN Jaccard, HDBSCAN (minimum cluster size 20, minimum samples 10), scored against every target by ARI and within-cluster homogeneity with the noise points excluded; the share of noise is reported with the scores. | `results/<model>/plots/qc/` |
+| `hdbscan_sensitivity.py` | the pooled-material HDBSCAN clusters (ORB-v3 pooled nodes, UMA-S pooled ang-norm, six layers each) at five coarser settings of minimum cluster size / minimum samples, each scored against the nine targets: clusters, noise share, largest cluster, ARI, within-cluster homogeneity. `--max-points N` for a quick check on a subsample. | `results/hdbscan_sensitivity/` |
 
 ### 4 `stages/probes/` — the supervised probes and their statistics
 
@@ -228,6 +229,7 @@ uv run python stages/probes/probes_orb.py --num-workers 8
 uv run python stages/extract/extract_uma.py --num-workers 8 --torch-threads 1
 uv run python stages/geometry/organisation_uma.py --num-workers 8
 uv run python stages/geometry/health_qc_uma.py --num-workers 8
+uv run python stages/geometry/hdbscan_sensitivity.py
 uv run python stages/probes/probes_uma.py --n-jobs 8
 
 # 4  statistics

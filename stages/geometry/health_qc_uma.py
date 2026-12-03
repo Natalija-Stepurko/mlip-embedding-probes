@@ -769,9 +769,9 @@ def render_hdbscan_per_type(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> 
     return buf.getvalue() + "\n"
 
 
-def render_ari_nmi(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
+def render_ari_homogeneity(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
     structs, _ = qc.load_manifest(jsonl_path)
-    caveat = ("Caveat: per-atom ARI/NMI vs material properties broadcast each material's "
+    caveat = ("Caveat: per-atom scores vs material properties broadcast each material's "
               "value to all its atoms. The metric is partly confounded with material identity. "
               "element_identity is a pure per-atom signal and not affected.")
     # (group name, emb keys, layers, layer labels, extra categorical, extra continuous)
@@ -782,7 +782,7 @@ def render_ari_nmi(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
         ("edge_pooled", EDGE_POOLED_KEYS, EDGE_LAYERS, EDGE_LAYER_LBLS, None,               None),
     ]
     for gname, ets, layers, lbls, extra_cat, extra_cont in GROUPS:
-        out_path = qc_dir / f"hdbscan_ari_nmi_{gname}.png"
+        out_path = qc_dir / f"hdbscan_ari_homogeneity_{gname}.png"
         if out_path.exists():
             continue
         prop_list = list(qc.CAT_PROPS) + ([extra_cat] if extra_cat else []) \
@@ -790,7 +790,8 @@ def render_ari_nmi(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
         n_cat_split = len(qc.CAT_PROPS) + (1 if extra_cat else 0)
         n_lay = len(layers)
         ari_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
-        nmi_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
+        hom_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
+        noise_d: dict[str, np.ndarray] = {et: np.full(n_lay, np.nan) for et in ets}
         for et in ets:
             slice_p = qc_dir / "_cache" / f"{et}_hdbscan_idx.npy"
             if not slice_p.exists():
@@ -801,6 +802,7 @@ def render_ari_nmi(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
                 if not h_p.exists():
                     continue
                 labels = np.load(h_p, allow_pickle=True)["labels"]
+                noise_d[et][li] = float((labels == -1).mean())
                 cache = np.load(cache_path(plots_dir, layer, et), allow_pickle=True)
                 mids = cache["mp_ids"][slice_idx]
                 for pi, prop in enumerate(prop_list):
@@ -819,13 +821,13 @@ def render_ari_nmi(qc_dir: Path, plots_dir: Path, jsonl_path: Path) -> str:
                         vals = qc.cont_array(structs, mids, prop); is_cont = True
                     if vals is None:
                         continue
-                    a, n = qc.ari_nmi_for_row_property(labels, vals, is_cont)
+                    a, n = qc.ari_homogeneity_for_row_property(labels, vals, is_cont)
                     ari_d[et][pi, li] = a
-                    nmi_d[et][pi, li] = n
-        qc.plot_ari_nmi_heatmap(ari_d, nmi_d, prop_list, n_cat_split,
+                    hom_d[et][pi, li] = n
+        qc.plot_ari_homogeneity_heatmap(ari_d, hom_d, prop_list, n_cat_split,
                                   ets, EMB_LABELS, lbls,
-                                  f"FairChem UMA — HDBSCAN ARI/NMI ({gname})",
-                                  out_path, caveat=caveat)
+                                  f"FairChem UMA — HDBSCAN clusters vs properties ({gname}); noise excluded",
+                                  out_path, caveat=caveat, noise=noise_d)
     return ""
 
 
@@ -966,7 +968,7 @@ def main() -> None:
     if "hdbscan" in sections:
         txt = render_hdbscan_per_type(qc_dir, plots_dir, jsonl_path)
         qc.write_section(qc_dir, 10, "hdbscan", txt); print(txt[:2000], flush=True)
-        render_ari_nmi(qc_dir, plots_dir, jsonl_path)
+        render_ari_homogeneity(qc_dir, plots_dir, jsonl_path)
 
     summary = qc.assemble_summary(qc_dir, header=(
         "FairChem UMA-S — Embedding QC Summary\n" + "=" * 60))
