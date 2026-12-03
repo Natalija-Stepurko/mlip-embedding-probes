@@ -17,7 +17,7 @@ Analyses (faithful to notebook):
   7b. Q3b — Linear CKA between all layer pairs (heatmap + line)
   7c. Q3c — SVCCA between all layer pairs (heatmap + line)
   8. HDBSCAN — adaptive calibration, per-type all-layer UMAP grids,
-              post-hoc property tables, ARI/NMI heatmap (atom / pooled / edge)
+              post-hoc property tables, ARI / within-cluster homogeneity heatmap (atom / pooled / edge)
 
 Outputs land in `$MLIP_PROBES_ROOT/results/orb/plots/qc/` (+ qc/_cache/, qc/sections/).
 
@@ -99,7 +99,7 @@ def cache_path_edges(emb_dir: Path, plots_dir: Path, layer: str, et: str) -> Pat
 
 
 # ---------------------------------------------------------------------------
-# Scalar-cache helpers — persist Q3 (Jaccard / CKA / SVCCA) and ARI/NMI values
+# Scalar-cache helpers — persist Q3 (Jaccard / CKA / SVCCA) and ARI / homogeneity values
 # as machine-readable JSON alongside the figures, so the numbers are directly
 # accessible without re-parsing the text report or re-reading the plots.
 # ---------------------------------------------------------------------------
@@ -913,12 +913,12 @@ def render_hdbscan_per_type(qc_dir: Path, emb_dir: Path, plots_dir: Path,
     return buf.getvalue()
 
 
-def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
+def render_ari_homogeneity(qc_dir: Path, emb_dir: Path, plots_dir: Path,
                      jsonl_path: Path) -> str:
     structs, _ = qc.load_manifest(jsonl_path)
     buf = io.StringIO()
-    buf.write("=" * 60 + "\nHDBSCAN ARI / NMI vs Material Properties\n" + "=" * 60 + "\n")
-    caveat = ("Caveat: per-atom and per-edge ARI/NMI vs material properties broadcast each "
+    buf.write("=" * 60 + "\nHDBSCAN ARI / within-cluster homogeneity vs Material Properties (noise excluded)\n" + "=" * 60 + "\n")
+    caveat = ("Caveat: per-atom and per-edge scores vs material properties broadcast each "
               "material's value to all its rows. The metric is then partly confounded with "
               "material identity. Pure per-row signals (element_identity, bond_type) are not.")
     KINDS = {
@@ -928,8 +928,8 @@ def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
     n_lay = len(ALL_LAYERS)
 
     for kind, (ets, _) in KINDS.items():
-        out_path = qc_dir / f"hdbscan_ari_nmi_{kind}.png"
-        sc_p = scalar_path(qc_dir, f"ari_nmi_{kind}")
+        out_path = qc_dir / f"hdbscan_ari_homogeneity_{kind}.png"
+        sc_p = scalar_path(qc_dir, f"ari_homogeneity_{kind}")
         if out_path.exists() and sc_p.exists():
             continue
 
@@ -946,7 +946,8 @@ def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
             n_cat_split = len(qc.CAT_PROPS)
 
         ari_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
-        nmi_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
+        hom_d: dict[str, np.ndarray] = {et: np.full((len(prop_list), n_lay), np.nan) for et in ets}
+        noise_d: dict[str, np.ndarray] = {et: np.full(n_lay, np.nan) for et in ets}
 
         for et in ets:
             slice_p = qc_dir / "_cache" / f"{et}_hdbscan_idx.npy"
@@ -956,6 +957,7 @@ def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
                 if not h_p.exists():
                     continue
                 labels = np.load(h_p, allow_pickle=True)["labels"]
+                noise_d[et][li] = float((labels == -1).mean())
                 cache = np.load(_path_for(emb_dir, plots_dir, layer, et), allow_pickle=True)
                 mids = cache["mp_ids"][slice_idx]
                 for pi, prop in enumerate(prop_list):
@@ -976,11 +978,11 @@ def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
                         is_cont = True
                     if vals is None:
                         continue
-                    a, n = qc.ari_nmi_for_row_property(labels, vals, is_cont)
+                    a, n = qc.ari_homogeneity_for_row_property(labels, vals, is_cont)
                     ari_d[et][pi, li] = a
-                    nmi_d[et][pi, li] = n
-        # Persist scalars: {ari|nmi}[emb_type][property][layer_label] = value
-        dump_scalars(qc_dir, f"ari_nmi_{kind}", {
+                    hom_d[et][pi, li] = n
+        # Persist scalars: {ari|homogeneity}[emb_type][property][layer_label] = value; noise_share[emb_type][layer_label]
+        dump_scalars(qc_dir, f"ari_homogeneity_{kind}", {
             "metric": "hdbscan_cluster_vs_property_agreement",
             "kind": kind,
             "emb_types": list(ets),
@@ -990,29 +992,30 @@ def render_ari_nmi(qc_dir: Path, emb_dir: Path, plots_dir: Path,
             "ari": {et: {prop_list[pi]: {LAYER_LBLS[li]: ari_d[et][pi, li]
                                           for li in range(n_lay)}
                           for pi in range(len(prop_list))} for et in ets},
-            "nmi": {et: {prop_list[pi]: {LAYER_LBLS[li]: nmi_d[et][pi, li]
-                                          for li in range(n_lay)}
-                          for pi in range(len(prop_list))} for et in ets},
+            "homogeneity": {et: {prop_list[pi]: {LAYER_LBLS[li]: hom_d[et][pi, li]
+                                                  for li in range(n_lay)}
+                                  for pi in range(len(prop_list))} for et in ets},
+            "noise_share": {et: {LAYER_LBLS[li]: noise_d[et][li] for li in range(n_lay)} for et in ets},
         })
         if not out_path.exists():
-            qc.plot_ari_nmi_heatmap(ari_d, nmi_d, prop_list, n_cat_split,
+            qc.plot_ari_homogeneity_heatmap(ari_d, hom_d, prop_list, n_cat_split,
                                      ets, ET_TITLES, LAYER_LBLS,
-                                     f"ORB v3 — HDBSCAN ARI/NMI ({kind})",
+                                     f"ORB v3 — HDBSCAN clusters vs properties ({kind}); noise excluded",
                                      out_path,
-                                     caveat=(caveat if kind == "individual" else None))
+                                     caveat=(caveat if kind == "individual" else None), noise=noise_d)
         # Append to summary
         buf.write(f"\n  {kind.upper()}  emb_types={ets}\n")
         for et in ets:
             buf.write(f"\n    {ET_TITLES[et]}\n")
             buf.write(f"      {'property':<22}")
             for lbl in LAYER_LBLS:
-                buf.write(f"{lbl + ' ARI':>10}{lbl + ' NMI':>10}")
+                buf.write(f"{lbl + ' ARI':>10}{lbl + ' hom':>10}")
             buf.write("\n")
             for pi, prop in enumerate(prop_list):
                 row = f"      {prop:<22}"
                 for li in range(n_lay):
                     a = ari_d[et][pi, li]
-                    n = nmi_d[et][pi, li]
+                    n = hom_d[et][pi, li]
                     row += (f"{a:>10.3f}{n:>10.3f}" if np.isfinite(a) and np.isfinite(n)
                             else f"{'N/A':>10}{'N/A':>10}")
                 buf.write(row + "\n")
@@ -1240,8 +1243,8 @@ def main() -> None:
     if "hdbscan" in sections:
         txt = render_hdbscan_per_type(qc_dir, emb_dir, plots_dir, jsonl_path)
         qc.write_section(qc_dir, 10, "hdbscan", txt); print(txt[:2000], flush=True)
-        txt2 = render_ari_nmi(qc_dir, emb_dir, plots_dir, jsonl_path)
-        qc.write_section(qc_dir, 11, "hdbscan_ari_nmi", txt2)
+        txt2 = render_ari_homogeneity(qc_dir, emb_dir, plots_dir, jsonl_path)
+        qc.write_section(qc_dir, 11, "hdbscan_ari_homogeneity", txt2)
 
     # ── Assemble summary ────────────────────────────────────────────────────
     summary = qc.assemble_summary(qc_dir, header=(

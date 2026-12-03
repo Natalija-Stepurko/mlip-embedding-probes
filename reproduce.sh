@@ -15,6 +15,7 @@ for m in orb uma; do
   run uv run python stages/geometry/organisation_$m.py --num-workers $J
   run uv run python stages/geometry/health_qc_$m.py --num-workers $J
 done
+run uv run python stages/geometry/hdbscan_sensitivity.py
 run uv run python stages/probes/probes_orb.py --num-workers $J
 run uv run python stages/probes/probes_uma.py --n-jobs $J
 run uv run python stages/probes/significance.py --n-jobs $J
